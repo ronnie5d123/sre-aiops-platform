@@ -33,7 +33,7 @@ Rules:
     user_prompt = f"""
 Investigate this incident:
 
-{json.dumps(incident_data, indent=2)}
+{json.dumps(incident_data, separators=(",", ":"))}
 
 Return exactly this JSON structure:
 

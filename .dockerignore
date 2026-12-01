@@ -10,3 +10,12 @@ incident-engine/data/
 *.db
 *.db-shm
 *.db-wal
+tests/
+incident-engine/manual_openai_check.py
+incident-engine/test_*.py
+incident-engine/*.backup
+.pytest_cache/
+**/.pytest_cache/
+**/__pycache__/
+**/*.pyc
+k8s/secret.example.yaml

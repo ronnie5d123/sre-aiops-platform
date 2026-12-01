@@ -1,4 +1,5 @@
 
+import asyncio
 from fastapi import Depends, FastAPI, HTTPException, Path as FastAPIPath, Query
 from fastapi.security import APIKeyHeader
 from starlette.concurrency import run_in_threadpool
@@ -10,7 +11,9 @@ import logging
 import sqlite3
 import json
 import os
+import re
 import secrets
+import time
 from contextlib import contextmanager
 from pydantic import BaseModel, Field, StrictStr
 from analyzer import analyze_application
@@ -73,6 +76,8 @@ DB_PATH = Path(
         str(Path(__file__).with_name("incidents.db"))
     )
 )
+INVESTIGATION_CLAIM_LEASE_SECONDS = 600
+INVESTIGATION_CLAIM_RENEW_INTERVAL_SECONDS = 60
 
 
 @contextmanager
@@ -85,6 +90,379 @@ def get_db_connection():
             yield connection
     finally:
         connection.close()
+
+
+def parse_alert_timestamp(value):
+    if not isinstance(value, str):
+        return None
+
+    fraction_match = re.search(
+        r".(?:\d{2}:\d{2}:\d{2}|\d{6})[.,](\d+)",
+        value,
+    )
+    fractional_seconds = (
+        fraction_match.group(1).rstrip("0")
+        if fraction_match
+        else ""
+    )
+    normalized_value = (
+        f"{value[:-1]}+00:00" if value.endswith(("Z", "z")) else value
+    )
+    try:
+        timestamp = datetime.fromisoformat(normalized_value)
+    except ValueError:
+        return None
+
+    offset = timestamp.utcoffset()
+    if (
+        timestamp.tzinfo is None
+        or offset is None
+        or offset.microseconds != 0
+    ):
+        return None
+
+    utc_second = (
+        timestamp.replace(microsecond=0)
+        .astimezone(timezone.utc)
+        .replace(microsecond=0)
+    )
+    return utc_second, fractional_seconds
+
+
+def compare_episode_timestamps(incoming, stored):
+    incoming_timestamp = parse_alert_timestamp(incoming)
+    stored_timestamp = parse_alert_timestamp(stored)
+    if incoming_timestamp is None or stored_timestamp is None:
+        return None
+
+    incoming_second, incoming_fraction = incoming_timestamp
+    stored_second, stored_fraction = stored_timestamp
+
+    if incoming_second < stored_second:
+        return -1
+    if incoming_second > stored_second:
+        return 1
+
+    fraction_width = max(len(incoming_fraction), len(stored_fraction))
+    incoming_fraction = incoming_fraction.ljust(fraction_width, "0")
+    stored_fraction = stored_fraction.ljust(fraction_width, "0")
+    if incoming_fraction < stored_fraction:
+        return -1
+    if incoming_fraction > stored_fraction:
+        return 1
+    return 0
+
+
+def is_older_or_incomparable_episode(incoming, stored):
+    comparison = compare_episode_timestamps(incoming, stored)
+    return comparison is None or comparison < 0
+
+
+def canonical_claim_starts_at(starts_at):
+    parsed_timestamp = parse_alert_timestamp(starts_at)
+    if parsed_timestamp is not None:
+        timestamp, fractional_seconds = parsed_timestamp
+        canonical_timestamp = timestamp.isoformat(timespec="seconds")
+        canonical_timestamp = canonical_timestamp.replace("+00:00", "")
+        if fractional_seconds:
+            canonical_timestamp += f".{fractional_seconds}"
+        return canonical_timestamp + "Z"
+
+    return "raw:" + json.dumps(
+        starts_at,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def acquire_investigation_claim(fingerprint, starts_at):
+    starts_at = canonical_claim_starts_at(starts_at)
+    now = time.time()
+    claim_token = secrets.token_urlsafe(32)
+
+    with get_db_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        result = connection.execute(
+            """
+            INSERT INTO investigation_claims (
+                fingerprint,
+                starts_at,
+                claim_token,
+                lease_expires_at
+            )
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(fingerprint, starts_at) DO UPDATE SET
+                claim_token = excluded.claim_token,
+                lease_expires_at = excluded.lease_expires_at
+            WHERE investigation_claims.lease_expires_at <= ?
+            """,
+            (
+                fingerprint,
+                starts_at,
+                claim_token,
+                now + INVESTIGATION_CLAIM_LEASE_SECONDS,
+                now,
+            ),
+        )
+
+    return claim_token if result.rowcount == 1 else None
+
+
+def renew_investigation_claim(fingerprint, starts_at, claim_token):
+    starts_at = canonical_claim_starts_at(starts_at)
+    with get_db_connection() as connection:
+        result = connection.execute(
+            """
+            UPDATE investigation_claims
+            SET lease_expires_at = ?
+            WHERE fingerprint = ?
+              AND starts_at = ?
+              AND claim_token = ?
+            """,
+            (
+                time.time() + INVESTIGATION_CLAIM_LEASE_SECONDS,
+                fingerprint,
+                starts_at,
+                claim_token,
+            ),
+        )
+
+    return result.rowcount == 1
+
+
+def release_investigation_claim(fingerprint, starts_at, claim_token):
+    starts_at = canonical_claim_starts_at(starts_at)
+    with get_db_connection() as connection:
+        connection.execute(
+            """
+            DELETE FROM investigation_claims
+            WHERE fingerprint = ?
+              AND starts_at = ?
+              AND claim_token = ?
+            """,
+            (fingerprint, starts_at, claim_token),
+        )
+
+
+async def maintain_investigation_claim(
+    fingerprint,
+    starts_at,
+    claim_token,
+    stop_event,
+    lost_event,
+):
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=INVESTIGATION_CLAIM_RENEW_INTERVAL_SECONDS,
+            )
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        try:
+            renewed = await run_in_threadpool(
+                renew_investigation_claim,
+                fingerprint,
+                starts_at,
+                claim_token,
+            )
+        except Exception:
+            logger.exception("Investigation claim renewal failed")
+            lost_event.set()
+            return
+
+        if not renewed:
+            logger.warning(
+                "Investigation claim is no longer owned for %s",
+                fingerprint,
+            )
+            lost_event.set()
+            return
+
+
+async def stop_investigation_claim_heartbeat(stop_event, heartbeat):
+    stop_event.set()
+    await heartbeat
+
+
+async def release_investigation_claim_after_heartbeat(
+    fingerprint,
+    starts_at,
+    claim_token,
+    stop_event,
+    heartbeat,
+):
+    stop_event.set()
+    try:
+        await heartbeat
+    finally:
+        await run_in_threadpool(
+            release_investigation_claim,
+            fingerprint,
+            starts_at,
+            claim_token,
+        )
+
+
+async def await_task_shielded(task):
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if cancellation is None:
+                cancellation = error
+
+    task.result()
+    if cancellation is not None:
+        raise cancellation
+
+
+def persist_incident(
+    incident,
+    investigation_json,
+    claim_starts_at=None,
+    claim_token=None,
+):
+    with get_db_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            """
+            SELECT starts_at, first_received_at, investigation_json
+            FROM incidents
+            WHERE fingerprint = ?
+            """,
+            (incident["fingerprint"],),
+        ).fetchone()
+
+        owns_claim = False
+        if claim_token:
+            claim_starts_at = canonical_claim_starts_at(claim_starts_at)
+            claim = connection.execute(
+                """
+                SELECT claim_token
+                FROM investigation_claims
+                WHERE fingerprint = ? AND starts_at = ?
+                """,
+                (incident["fingerprint"], claim_starts_at),
+            ).fetchone()
+            owns_claim = (
+                claim is not None and claim["claim_token"] == claim_token
+            )
+            if not owns_claim:
+                investigation_json = None
+
+        if existing:
+            if is_older_or_incomparable_episode(
+                incident["starts_at"],
+                existing["starts_at"],
+            ):
+                if owns_claim:
+                    connection.execute(
+                        """
+                        DELETE FROM investigation_claims
+                        WHERE fingerprint = ?
+                          AND starts_at = ?
+                          AND claim_token = ?
+                        """,
+                        (
+                            incident["fingerprint"],
+                            claim_starts_at,
+                            claim_token,
+                        ),
+                    )
+                return
+
+        incident["first_received_at"] = (
+            existing["first_received_at"]
+            if existing
+            else incident["last_received_at"]
+        )
+
+        if investigation_json is not None:
+            previous_is_successful = (
+                existing is not None
+                and is_successful_complete_investigation(
+                    existing["investigation_json"]
+                )
+            )
+            new_is_successful = is_successful_complete_investigation(
+                investigation_json
+            )
+
+            if previous_is_successful and not new_is_successful:
+                investigation_json = preserve_investigation_for_episode(
+                    existing["investigation_json"],
+                    existing["starts_at"],
+                )
+        elif existing and incident["status"] != "firing":
+            investigation_json = preserve_investigation_for_episode(
+                existing["investigation_json"],
+                existing["starts_at"],
+            )
+
+        connection.execute(
+            """
+            INSERT INTO incidents (
+                fingerprint,
+                alert_name,
+                severity,
+                summary,
+                status,
+                starts_at,
+                first_received_at,
+                last_received_at,
+                resolved_at,
+                investigation_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fingerprint) DO UPDATE SET
+                alert_name = excluded.alert_name,
+                severity = excluded.severity,
+                summary = excluded.summary,
+                status = excluded.status,
+                starts_at = excluded.starts_at,
+                last_received_at = excluded.last_received_at,
+                resolved_at = CASE
+                    WHEN excluded.status = 'resolved'
+                    THEN excluded.last_received_at
+                    ELSE NULL
+                END,
+                investigation_json = COALESCE(
+                    excluded.investigation_json,
+                    incidents.investigation_json
+                )
+            """,
+            (
+                incident["fingerprint"],
+                incident["alert_name"],
+                incident["severity"],
+                incident["summary"],
+                incident["status"],
+                incident["starts_at"],
+                incident["first_received_at"],
+                incident["last_received_at"],
+                incident["resolved_at"],
+                investigation_json,
+            ),
+        )
+
+        if owns_claim:
+            connection.execute(
+                """
+                DELETE FROM investigation_claims
+                WHERE fingerprint = ?
+                  AND starts_at = ?
+                  AND claim_token = ?
+                """,
+                (
+                    incident["fingerprint"],
+                    claim_starts_at,
+                    claim_token,
+                ),
+            )
 
 
 def is_non_empty_string(value):
@@ -164,7 +542,10 @@ def is_successful_complete_investigation(investigation_json):
 def has_successful_complete_investigation(
     investigation_json, starts_at, stored_starts_at
 ):
-    if not starts_at or stored_starts_at != starts_at:
+    if (
+        not starts_at
+        or compare_episode_timestamps(starts_at, stored_starts_at) != 0
+    ):
         return False
 
     try:
@@ -179,7 +560,7 @@ def has_successful_complete_investigation(
         "alert_starts_at", stored_starts_at
     )
     return (
-        investigation_starts_at == starts_at
+        compare_episode_timestamps(investigation_starts_at, starts_at) == 0
         and is_successful_complete_investigation(investigation_json)
     )
 
@@ -230,6 +611,16 @@ def initialize_database():
                 ALTER TABLE incidents
                 ADD COLUMN investigation_json TEXT
             """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS investigation_claims (
+                fingerprint TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                claim_token TEXT NOT NULL,
+                lease_expires_at REAL NOT NULL,
+                PRIMARY KEY (fingerprint, starts_at)
+            )
+        """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS remediation_actions (
@@ -314,31 +705,25 @@ async def health():
 
 @app.post("/webhook")
 async def receive_alert(payload: dict):
-
     alerts = payload.get("alerts", [])
-
     logger.info("Received %s alert(s)", len(alerts))
-
     processed_incidents = []
 
-    with get_db_connection() as connection:
+    for alert in alerts:
+        labels = alert.get("labels", {})
+        annotations = alert.get("annotations", {})
+        fingerprint = alert.get("fingerprint")
 
-        for alert in alerts:
+        # Alertmanager normally provides a fingerprint.
+        if not fingerprint:
+            logger.warning("Alert missing fingerprint; skipping")
+            continue
 
-            labels = alert.get("labels", {})
-            annotations = alert.get("annotations", {})
-
-            fingerprint = alert.get("fingerprint")
-
-            # Alertmanager normally provides a fingerprint.
-            if not fingerprint:
-                logger.warning("Alert missing fingerprint; skipping")
-                continue
-
-            status = alert.get("status", "unknown")
-            starts_at = alert.get("startsAt")
-            investigation = None
-            existing = connection.execute(
+        status = alert.get("status", "unknown")
+        starts_at = alert.get("startsAt")
+        claim_starts_at = starts_at
+        with get_db_connection() as connection:
+            row = connection.execute(
                 """
                 SELECT starts_at, first_received_at, investigation_json
                 FROM incidents
@@ -346,163 +731,225 @@ async def receive_alert(payload: dict):
                 """,
                 (fingerprint,),
             ).fetchone()
+        existing = dict(row) if row else None
 
-            if status == "firing":
-                if not (
-                    existing
-                    and has_successful_complete_investigation(
-                        existing["investigation_json"],
+        received_at = datetime.now(timezone.utc).isoformat()
+        incident = {
+            "fingerprint": fingerprint,
+            "alert_name": labels.get("alertname", "Unknown"),
+            "severity": labels.get("severity", "unknown"),
+            "summary": annotations.get("summary", "No summary available"),
+            "status": status,
+            "starts_at": starts_at,
+            "first_received_at": (
+                existing["first_received_at"] if existing else received_at
+            ),
+            "last_received_at": received_at,
+            "resolved_at": received_at if status == "resolved" else None,
+        }
+        investigation_json = None
+        claim_token = None
+
+        if existing and is_older_or_incomparable_episode(
+            starts_at,
+            existing["starts_at"],
+        ):
+            comparison = compare_episode_timestamps(
+                starts_at,
+                existing["starts_at"],
+            )
+            logger.warning(
+                "Ignoring episode for %s because its start time is %s the stored episode",
+                fingerprint,
+                "incomparable with" if comparison is None else "older than",
+            )
+
+        if status == "firing" and not (
+            existing
+            and (
+                has_successful_complete_investigation(
+                    existing["investigation_json"],
+                    starts_at,
+                    existing["starts_at"],
+                )
+                or is_older_or_incomparable_episode(
+                    starts_at,
+                    existing["starts_at"],
+                )
+            )
+        ):
+            claim_token = await run_in_threadpool(
+                acquire_investigation_claim,
+                fingerprint,
+                claim_starts_at,
+            )
+
+            if claim_token is None:
+                logger.info(
+                    "Investigation already in progress for %s; skipping duplicate",
+                    fingerprint,
+                )
+                await run_in_threadpool(
+                    persist_incident,
+                    incident,
+                    None,
+                )
+            else:
+                stop_event = asyncio.Event()
+                lost_event = asyncio.Event()
+                heartbeat = asyncio.create_task(
+                    maintain_investigation_claim(
+                        fingerprint,
+                        claim_starts_at,
+                        claim_token,
+                        stop_event,
+                        lost_event,
+                    )
+                )
+
+                try:
+                    with get_db_connection() as connection:
+                        row = connection.execute(
+                            """
+                            SELECT starts_at, first_received_at,
+                                   investigation_json
+                            FROM incidents
+                            WHERE fingerprint = ?
+                            """,
+                            (fingerprint,),
+                        ).fetchone()
+                    existing = dict(row) if row else None
+
+                    if existing and is_older_or_incomparable_episode(
                         starts_at,
                         existing["starts_at"],
-                    )
-                ):
-                    try:
-                        analysis = await run_in_threadpool(analyze_application)
-                    except Exception as error:
-                        logger.exception("Monitoring analysis failed")
-                        analysis = {
-                            "status": "failed",
-                            "error": str(error),
-                        }
+                    ):
+                        comparison = compare_episode_timestamps(
+                            starts_at,
+                            existing["starts_at"],
+                        )
+                        logger.warning(
+                            "Ignoring episode for %s because its start time is %s the stored episode",
+                            fingerprint,
+                            (
+                                "incomparable with"
+                                if comparison is None
+                                else "older than"
+                            ),
+                        )
 
-                    incident_data = {
-                        "alert_name": labels.get("alertname", "Unknown"),
-                        "severity": labels.get("severity", "unknown"),
-                        "summary": annotations.get(
-                            "summary", "No summary available"
-                        ),
-                        "description": annotations.get(
-                            "description", "No description available"
-                        ),
-                        "monitoring_analysis": analysis,
-                    }
-
-                    ai_report = {
-                        "status": "skipped",
-                        "reason": "Monitoring analysis is incomplete",
-                    }
-
-                    if (
-                        isinstance(analysis, dict)
-                        and analysis.get("monitoring_status") == "complete"
+                    if not (
+                        existing
+                        and (
+                            has_successful_complete_investigation(
+                                existing["investigation_json"],
+                                starts_at,
+                                existing["starts_at"],
+                            )
+                            or is_older_or_incomparable_episode(
+                                starts_at,
+                                existing["starts_at"],
+                            )
+                        )
                     ):
                         try:
-                            ai_report = await run_in_threadpool(
-                                investigate_incident,
-                                incident_data,
-                            )
-                            logger.info(
-                                "AI investigation completed for %s",
-                                incident_data["alert_name"],
+                            analysis = await run_in_threadpool(
+                                analyze_application
                             )
                         except Exception as error:
-                            logger.exception("AI investigation failed")
-                            ai_report = {
+                            logger.exception("Monitoring analysis failed")
+                            analysis = {
                                 "status": "failed",
                                 "error": str(error),
                             }
 
-                    investigation = {
-                        "alert_starts_at": starts_at,
-                        "monitoring_analysis": analysis,
-                        "ai_investigation": ai_report,
-                    }
+                        incident_data = {
+                            "alert_name": labels.get("alertname", "Unknown"),
+                            "severity": labels.get("severity", "unknown"),
+                            "summary": annotations.get(
+                                "summary", "No summary available"
+                            ),
+                            "description": annotations.get(
+                                "description", "No description available"
+                            ),
+                            "monitoring_analysis": analysis,
+                        }
 
-                    previous_is_successful = (
-                        existing is not None
-                        and is_successful_complete_investigation(
-                            existing["investigation_json"]
+                        ai_report = {
+                            "status": "skipped",
+                            "reason": "Monitoring analysis is incomplete",
+                        }
+
+                        if (
+                            isinstance(analysis, dict)
+                            and analysis.get("monitoring_status") == "complete"
+                            and not lost_event.is_set()
+                        ):
+                            try:
+                                ai_report = await run_in_threadpool(
+                                    investigate_incident,
+                                    incident_data,
+                                )
+                                logger.info(
+                                    "AI investigation completed for %s",
+                                    incident_data["alert_name"],
+                                )
+                            except Exception as error:
+                                logger.exception("AI investigation failed")
+                                ai_report = {
+                                    "status": "failed",
+                                    "error": str(error),
+                                }
+                        elif lost_event.is_set():
+                            ai_report = {
+                                "status": "skipped",
+                                "reason": "Investigation claim is no longer owned",
+                            }
+
+                        investigation_json = json.dumps({
+                            "alert_starts_at": starts_at,
+                            "monitoring_analysis": analysis,
+                            "ai_investigation": ai_report,
+                        })
+
+                    stop_task = asyncio.create_task(
+                        stop_investigation_claim_heartbeat(
+                            stop_event,
+                            heartbeat,
                         )
                     )
-                    new_is_successful = is_successful_complete_investigation(
-                        json.dumps(investigation)
+                    await await_task_shielded(stop_task)
+                    await run_in_threadpool(
+                        persist_incident,
+                        incident,
+                        investigation_json,
+                        claim_starts_at,
+                        claim_token,
                     )
-
-                    if previous_is_successful and not new_is_successful:
-                        investigation_json = preserve_investigation_for_episode(
-                            existing["investigation_json"], existing["starts_at"]
+                finally:
+                    cleanup_task = asyncio.create_task(
+                        release_investigation_claim_after_heartbeat(
+                            fingerprint,
+                            claim_starts_at,
+                            claim_token,
+                            stop_event,
+                            heartbeat,
                         )
-                    else:
-                        investigation_json = json.dumps(investigation)
-                else:
-                    investigation_json = None
-            else:
-                investigation_json = (
-                    preserve_investigation_for_episode(
-                        existing["investigation_json"], existing["starts_at"]
                     )
-                    if existing
-                    else None
-                )
-
-            received_at = datetime.now(timezone.utc).isoformat()
-
-            incident = {
-                "fingerprint": fingerprint,
-                "alert_name": labels.get("alertname", "Unknown"),
-                "severity": labels.get("severity", "unknown"),
-                "summary": annotations.get(
-                    "summary", "No summary available"
-                ),
-                "status": status,
-                "starts_at": starts_at,
-                "first_received_at": (
-                    existing["first_received_at"] if existing else received_at
-                ),
-                "last_received_at": received_at,
-                "resolved_at": received_at if status == "resolved" else None,
-            }
-            connection.execute("""
-                INSERT INTO incidents (
-                    fingerprint,
-                    alert_name,
-                    severity,
-                    summary,
-                    status,
-                    starts_at,
-                    first_received_at,
-                    last_received_at,
-                    resolved_at,
-                    investigation_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-
-                ON CONFLICT(fingerprint) DO UPDATE SET
-                    alert_name = excluded.alert_name,
-                    severity = excluded.severity,
-                    summary = excluded.summary,
-                    status = excluded.status,
-                    starts_at = excluded.starts_at,
-                    last_received_at = excluded.last_received_at,
-                    resolved_at = CASE
-                        WHEN excluded.status = 'resolved'
-                        THEN excluded.last_received_at
-                        ELSE NULL
-                    END,
-                    investigation_json = COALESCE(
-                        excluded.investigation_json,
-                        incidents.investigation_json
-                    )
-            """, (
-                incident["fingerprint"],
-                incident["alert_name"],
-                incident["severity"],
-                incident["summary"],
-                incident["status"],
-                incident["starts_at"],
-                incident["first_received_at"],
-                incident["last_received_at"],
-                incident["resolved_at"],
-                investigation_json
-            ))
-
-            processed_incidents.append(incident)
-
-            logger.info(
-                "Incident stored: %s | %s",
-                incident["alert_name"],
-                incident["status"]
+                    await await_task_shielded(cleanup_task)
+        else:
+            await run_in_threadpool(
+                persist_incident,
+                incident,
+                None,
             )
+
+        processed_incidents.append(incident)
+        logger.info(
+            "Incident stored: %s | %s",
+            incident["alert_name"],
+            incident["status"],
+        )
 
     return {
         "message": "Alerts processed successfully",

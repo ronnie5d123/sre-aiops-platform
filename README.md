@@ -32,32 +32,13 @@ AI output summarizes evidence, forms hypotheses, and recommends investigation st
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    app["FastAPI application"] -->|"Prometheus scrapes /metrics"| prom["Prometheus (existing operator in Kubernetes)"]
-    prom -->|"Alert rules"| am["Alertmanager"]
-    am -->|"Firing and resolved webhooks"| engine["Incident Engine (FastAPI)"]
-    engine -->|"PromQL evidence queries"| prom
-    engine --> analyzer["Monitoring analyzer"]
-    engine -->|"Local inference"| ollama["Ollama<br/>qwen2.5:3b"]
-    engine --> sqlite[("SQLite incident store")]
-    grafana["Grafana"] -->|"PromQL dashboards"| prom
-```
+The project has two deployment paths: Docker Compose runs the application, monitoring stack, and Incident Engine together locally; Kubernetes deploys project-owned resources in `sre-aiops` and reuses the existing Prometheus Operator, Prometheus, and Grafana installation in `monitoring`. The Kubernetes manifests do not deploy a second Prometheus or Grafana stack.
 
-The application exposes health, Prometheus metrics, and controlled error/latency simulation endpoints. Prometheus scrapes metrics and evaluates alert rules. Alertmanager routes firing and resolved notifications to the Incident Engine. For firing alerts, the engine queries Prometheus, analyzes the monitoring evidence, and calls local Ollama when the evidence is complete. It stores incidents and investigation results in SQLite. Grafana reads Prometheus metrics for dashboards.
+**Detailed diagrams:** [Platform Architecture](docs/architecture.md#platform-architecture) · [Incident Response and Remediation Workflow](docs/architecture.md#incident-response-and-remediation-workflow).
 
-The project has two distinct deployment paths:
+In the Kubernetes deployment, Prometheus discovers the project's `ServiceMonitor`, scrapes the FastAPI `/metrics` endpoint through its Kubernetes Service, and evaluates the project's `PrometheusRule`. Prometheus sends firing and resolved alerts to the project Alertmanager in `sre-aiops`, which delivers webhook notifications to the Incident Engine. For firing alerts, the engine queries Prometheus for investigation evidence and uses Ollama on the external Windows developer host when the monitoring evidence is complete. It persists incident, investigation, remediation, and audit records in SQLite at `/data/incidents.db` on the project's PVC. Grafana queries Prometheus for dashboards.
 
-- **Docker Compose** starts the application, Prometheus, Grafana, Alertmanager, and Incident Engine together on a local Docker network.
-- **Kubernetes** deploys the application and Incident Engine plus project-specific monitoring resources into `sre-aiops`, while reusing an existing Prometheus Operator / kube-prometheus-stack installation. The checked-in manifests do not install another Prometheus or Grafana stack.
-
-The incident flow is:
-
-1. Prometheus scrapes the FastAPI application's `/metrics` endpoint.
-2. Prometheus evaluates alert rules and forwards alerts to Alertmanager.
-3. Alertmanager sends firing and resolved notifications to the Incident Engine.
-4. For firing alerts, the engine queries Prometheus, analyzes the evidence, and invokes Ollama when the monitoring snapshot is complete.
-5. The engine stores incident details and the investigation in SQLite. Repeated notifications update the incident record; a successful investigation for the same fingerprint and episode is reused rather than rerun.
+Remediation requires human approval and runs through the embedded simulator only; it does not modify Kubernetes or other real infrastructure. Repeated notifications update the incident record, and a successful investigation for the same alert episode is reused rather than rerun.
 
 ## Technology
 
@@ -85,11 +66,14 @@ Start Ollama before testing AI-assisted incident processing. On Windows, `host.d
 
 ## Run locally
 
-From the repository root, start the Compose stack:
+Protected remediation API operations require `REMEDIATION_API_KEY`. Set a private local value in the same PowerShell session before starting the Compose stack; replace this placeholder with your own value:
 
 ```powershell
+$env:REMEDIATION_API_KEY = "replace-with-a-private-local-value"
 docker compose up --build -d
 ```
+
+Do not commit the key or include it in screenshots. `.gitignore` excludes local `.env` files (except `.env.example`); never put a real key in a tracked example file.
 
 Check service status and, if needed, inspect the Incident Engine logs:
 
@@ -106,7 +90,9 @@ docker compose down
 
 Prometheus data, Grafana data, and incident records are persisted using Docker volumes or the `incident-engine/data` bind mount. Do not use `docker compose down -v` if you want to retain that data.
 
-## Service URLs
+## Docker Compose access URLs
+
+Compose publishes the application on host port `8001` and the Incident Engine on host port `8002`.
 
 | Service | URL | Purpose |
 | --- | --- | --- |
@@ -212,6 +198,26 @@ The Kubernetes manifests include a dedicated Alertmanager, but do not include th
 
 The Prometheus Operator, Prometheus, Grafana, and their persistent storage are outside the checked-in `k8s/` resources. Grafana dashboard provisioning files are not checked in; the Compose Grafana state is held in its `grafana_data` volume, while Kubernetes Grafana is expected to come from the existing monitoring installation.
 
+### Local access with port-forward
+
+The following commands create local tunnels to the `ClusterIP` Services; they do not expose the Services publicly. Run them in separate PowerShell terminals and leave both running:
+
+Application terminal:
+
+```powershell
+kubectl port-forward -n sre-aiops svc/sre-aiops-app 8001:8000
+```
+
+Incident Engine terminal:
+
+```powershell
+kubectl port-forward -n sre-aiops svc/sre-aiops-incident-engine 18002:8002
+```
+
+Use [http://localhost:8001](http://localhost:8001) for the application and [http://localhost:18002](http://localhost:18002) for the Incident Engine. Protected remediation API operations require the `X-API-Key` header.
+
+The application port-forward uses local port `8001`, which is also the Docker Compose app host port. If Compose is still using it, stop the Compose stack with `docker compose down` or change the local port (the left side of the `local-port:service-port` mapping) to an unused port.
+
 ## Remediation workflow
 
 Remediation is an authenticated, human-approved lifecycle:
@@ -232,6 +238,12 @@ The experimental OpenAI check is not used by the Incident Engine application wor
 
 The Grafana overview dashboard queries Prometheus at the internal Compose address `http://prometheus:9090`. Grafana's data is persisted in the `grafana_data` volume. Dashboard provisioning files are not currently included in this repository, so the dashboard is maintained in Grafana's persisted data rather than recreated from a checked-in dashboard definition.
 
+## Screenshots
+
+- [Grafana application overview](docs/screenshots/grafana-application-overview.png.png)
+- [Prometheus alerts](docs/screenshots/prometheus-overview.png)
+- [Alertmanager notifications](docs/screenshots/Alertmanager-overview.png)
+
 ## Validation and tests
 
 Create and activate the project virtual environment and install the application and development requirements from PowerShell:
@@ -248,7 +260,7 @@ Run the complete regression suite:
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-The latest verified full-suite run collected 107 tests: **107 passed, 0 failed, 0 skipped**, with 6 FastAPI `on_event` deprecation warnings, in 10.87 seconds. This records that run only; later runs may have different results.
+The latest verified full-suite run collected 117 tests: **117 passed, 0 failed, 0 skipped**, with 6 FastAPI `on_event` deprecation warnings, in 21.27 seconds. This records that run only; later runs may have different results.
 
 The tests cover webhook and investigation behavior, Prometheus query handling, remediation validation/API/storage, and simulator-only execution. They use isolated test databases and mocked external calls; they do not require live Ollama inference.
 
@@ -256,6 +268,7 @@ The tests cover webhook and investigation behavior, Prometheus query handling, r
 
 ```text
 sre-aiops-platform/
+├── docs/                       # Architecture documentation and system diagrams
 ├── app/
 │   └── main.py                  # FastAPI app, fault injection, and metrics
 ├── alertmanager/
