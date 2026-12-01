@@ -4,6 +4,17 @@ A local, production-inspired observability and incident-investigation platform. 
 
 This is a learning and portfolio project for observability, SRE practices, incident lifecycle handling, and local AI integration. It is not production-ready or a managed service.
 
+## Screenshots
+
+### Grafana — Application Overview
+![Grafana application overview](docs/screenshots/grafana-application-overview.png.png)
+
+### Prometheus — Alerting
+![Prometheus alerts](docs/screenshots/prometheus-overview.png)
+
+### Alertmanager — Notifications
+![Alertmanager notifications](docs/screenshots/Alertmanager-overview.png)
+
 ## Capabilities
 
 ### Implemented
@@ -29,6 +40,18 @@ AI output summarizes evidence, forms hypotheses, and recommends investigation st
 - AWS infrastructure and Terraform.
 - CI/CD for tests, image builds, and deployment checks.
 - Reproducible Grafana dashboard provisioning and persistent Alertmanager state.
+
+## Demo: Incident Lifecycle
+
+1. Generate application errors using `/simulate-error`.
+2. Prometheus detects the increased HTTP 5xx error rate.
+3. Alertmanager forwards the firing alert to the Incident Engine.
+4. The Incident Engine collects Prometheus evidence and uses Ollama
+   to generate an investigation report.
+5. The incident and investigation are persisted in SQLite.
+6. An operator proposes a remediation action and approves or rejects it.
+7. Approved actions execute in the simulator, with outcomes recorded
+   in the audit trail.
 
 ## Architecture
 
@@ -263,6 +286,14 @@ Run the complete regression suite:
 The latest verified full-suite run collected 117 tests: **117 passed, 0 failed, 0 skipped**, with 6 FastAPI `on_event` deprecation warnings, in 21.27 seconds. This records that run only; later runs may have different results.
 
 The tests cover webhook and investigation behavior, Prometheus query handling, remediation validation/API/storage, and simulator-only execution. They use isolated test databases and mocked external calls; they do not require live Ollama inference.
+
+## Known Limitations
+
+- Remediation is simulated and does not modify real infrastructure.
+- Ollama availability and inference performance depend on the host machine.
+- Alertmanager notification state is not persisted across pod replacement.
+- Grafana dashboard provisioning is not yet reproducible from Git.
+- AWS infrastructure and CI/CD are not implemented.
 
 ## Project structure
 
