@@ -3,6 +3,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -121,6 +122,96 @@ class IncidentWebhookTests(unittest.TestCase):
                 ("test-fingerprint",),
             ).fetchone()
         return dict(row)
+
+    def test_blocking_investigation_work_is_offloaded_and_persisted(self):
+        analysis_started = threading.Event()
+        analysis_resumed = threading.Event()
+        analysis_timed_out = threading.Event()
+        ai_started = threading.Event()
+        ai_resumed = threading.Event()
+        ai_timed_out = threading.Event()
+
+        def wait_for_health(started, resumed, timed_out, result):
+            started.set()
+            if not resumed.wait(timeout=2):
+                timed_out.set()
+                raise TimeoutError("Health endpoint was not serviced")
+            return result
+
+        async def verify_health_remains_available(
+            started,
+            resumed,
+            timed_out,
+        ):
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, timeout=2))
+                health = await incident_main.health()
+                self.assertEqual(health["status"], "healthy")
+                self.assertFalse(timed_out.is_set())
+            finally:
+                resumed.set()
+
+        async def receive_with_health_checks():
+            webhook_task = asyncio.create_task(
+                incident_main.receive_alert(webhook_payload())
+            )
+            try:
+                await verify_health_remains_available(
+                    analysis_started,
+                    analysis_resumed,
+                    analysis_timed_out,
+                )
+                await verify_health_remains_available(
+                    ai_started,
+                    ai_resumed,
+                    ai_timed_out,
+                )
+                return await webhook_task
+            finally:
+                analysis_resumed.set()
+                ai_resumed.set()
+                if not webhook_task.done():
+                    await webhook_task
+
+        with (
+            patch.object(
+                incident_main,
+                "analyze_application",
+                side_effect=lambda: wait_for_health(
+                    analysis_started,
+                    analysis_resumed,
+                    analysis_timed_out,
+                    complete_analysis(),
+                ),
+            ) as analyze,
+            patch.object(
+                incident_main,
+                "investigate_incident",
+                side_effect=lambda incident_data: wait_for_health(
+                    ai_started,
+                    ai_resumed,
+                    ai_timed_out,
+                    successful_ai_report(),
+                ),
+            ) as investigate,
+        ):
+            response = asyncio.run(receive_with_health_checks())
+
+        self.assertEqual(analyze.call_count, 1)
+        self.assertEqual(investigate.call_count, 1)
+        self.assertEqual(response["incidents"][0]["status"], "firing")
+
+        stored = self.stored_incident()
+        self.assertEqual(stored["status"], "firing")
+        investigation = json.loads(stored["investigation_json"])
+        self.assertEqual(
+            investigation["monitoring_analysis"],
+            complete_analysis(),
+        )
+        self.assertEqual(
+            investigation["ai_investigation"],
+            successful_ai_report(),
+        )
 
     def test_repeated_firing_skips_analysis_and_ai_after_success(self):
         with (

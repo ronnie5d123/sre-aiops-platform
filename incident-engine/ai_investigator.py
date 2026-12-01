@@ -1,8 +1,12 @@
 
 import json
+import os
 import requests
 
-OLLAMA_URL = "http://host.docker.internal:11434/api/chat"
+OLLAMA_URL = os.getenv(
+    "OLLAMA_URL",
+    "http://host.docker.internal:11434/api/chat",
+)
 MODEL = "qwen2.5:3b"
 
 

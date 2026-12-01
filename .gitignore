@@ -11,6 +11,7 @@ venv/
 .env
 .env.*
 !.env.example
+k8s/incident-engine/secret.yaml
 
 # SQLite databases
 *.db

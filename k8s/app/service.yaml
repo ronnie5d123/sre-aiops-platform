@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sre-aiops-app
+  namespace: sre-aiops
+  labels:
+    app.kubernetes.io/name: sre-aiops-app
+spec:
+  selector:
+    app: sre-aiops-app
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+      protocol: TCP
+      name: http

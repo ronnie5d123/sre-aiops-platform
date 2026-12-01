@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sre-aiops-alertmanager-config
+  namespace: sre-aiops
+  labels:
+    app.kubernetes.io/name: sre-aiops-alertmanager
+data:
+  alertmanager.yml: |
+    global:
+      resolve_timeout: 5m
+
+    route:
+      receiver: "incident-engine"
+      group_by:
+        - alertname
+      group_wait: 10s
+      group_interval: 30s
+      repeat_interval: 1h
+
+    receivers:
+      - name: "incident-engine"
+        webhook_configs:
+          - url: "http://sre-aiops-incident-engine.sre-aiops.svc.cluster.local:8002/webhook"
+            send_resolved: true

@@ -98,23 +98,26 @@ def query_prometheus_vector(query: str):
 def get_application_metrics():
 
     queries = {
-        "availability": 'min(up{job="fastapi"})',
+        "availability": 'min(up{job=~"^(fastapi|sre-aiops-app)$"})',
 
         "http_500_rate": (
             'sum(rate(app_requests_total'
-            '{http_status="500"}[5m]))'
+            '{http_status="500"}[5m])) or vector(0)'
         ),
 
         "http_5xx_rate": (
             'sum(rate(app_requests_total'
-            '{http_status=~"5.."}[5m]))'
+            '{http_status=~"5.."}[5m])) or vector(0)'
         ),
 
         "http_5xx_ratio": (
+            '('
             'sum(rate(app_requests_total'
-            '{http_status=~"5.."}[5m]))'
-            ' / '
-            'clamp_min(sum(rate(app_requests_total[5m])), 0.001)'
+            '{http_status=~"5.."}[5m])) or vector(0)'
+            ') / '
+            'clamp_min(('
+            'sum(rate(app_requests_total[5m])) or vector(0)'
+            '), 0.001)'
         ),
 
         "p95_latency": (

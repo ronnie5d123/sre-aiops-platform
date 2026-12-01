@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sre-aiops-incident-engine
+  namespace: sre-aiops
+  labels:
+    app.kubernetes.io/name: sre-aiops-incident-engine
+    app.kubernetes.io/part-of: sre-aiops-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: sre-aiops-incident-engine
+  ports:
+    - name: http
+      port: 8002
+      targetPort: 8002
+      protocol: TCP

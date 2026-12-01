@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sre-aiops-app
+  namespace: sre-aiops
+  labels:
+    app.kubernetes.io/name: sre-aiops-app
+    app.kubernetes.io/part-of: sre-aiops-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sre-aiops-app
+  template:
+    metadata:
+      labels:
+        app: sre-aiops-app
+    spec:
+      containers:
+        - name: app
+          image: sre-aiops-app:1.0.0
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

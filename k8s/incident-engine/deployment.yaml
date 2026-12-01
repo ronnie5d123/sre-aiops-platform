@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sre-aiops-incident-engine
+  namespace: sre-aiops
+  labels:
+    app.kubernetes.io/name: sre-aiops-incident-engine
+    app.kubernetes.io/part-of: sre-aiops-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sre-aiops-incident-engine
+  template:
+    metadata:
+      labels:
+        app: sre-aiops-incident-engine
+    spec:
+      containers:
+        - name: incident-engine
+          image: sre-aiops-incident-engine:1.0.4
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8002
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: sre-aiops-incident-config
+          env:
+            - name: REMEDIATION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sre-aiops-remediation
+                  key: REMEDIATION_API_KEY
+          volumeMounts:
+            - name: incident-data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: incident-data
+          persistentVolumeClaim:
+            claimName: sre-aiops-incident-data

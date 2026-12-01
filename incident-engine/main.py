@@ -1,6 +1,7 @@
 
 from fastapi import Depends, FastAPI, HTTPException, Path as FastAPIPath, Query
 from fastapi.security import APIKeyHeader
+from starlette.concurrency import run_in_threadpool
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -356,7 +357,7 @@ async def receive_alert(payload: dict):
                     )
                 ):
                     try:
-                        analysis = analyze_application()
+                        analysis = await run_in_threadpool(analyze_application)
                     except Exception as error:
                         logger.exception("Monitoring analysis failed")
                         analysis = {
@@ -386,7 +387,10 @@ async def receive_alert(payload: dict):
                         and analysis.get("monitoring_status") == "complete"
                     ):
                         try:
-                            ai_report = investigate_incident(incident_data)
+                            ai_report = await run_in_threadpool(
+                                investigate_incident,
+                                incident_data,
+                            )
                             logger.info(
                                 "AI investigation completed for %s",
                                 incident_data["alert_name"],

@@ -1,9 +1,12 @@
+import importlib
 import json
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
+import ai_investigator
 from ai_investigator import MODEL, OLLAMA_URL, investigate_incident
 
 
@@ -40,6 +43,24 @@ VALID_REPORT = {
     "recommended_actions": ["Inspect application logs."],
     "confirmed_root_cause": None,
 }
+
+
+def test_ollama_url_supports_environment_override_and_default():
+    try:
+        with patch.dict(os.environ):
+            os.environ.pop("OLLAMA_URL", None)
+            assert (
+                importlib.reload(ai_investigator).OLLAMA_URL
+                == "http://host.docker.internal:11434/api/chat"
+            )
+
+            os.environ["OLLAMA_URL"] = "http://ollama.example:11434/api/chat"
+            assert (
+                importlib.reload(ai_investigator).OLLAMA_URL
+                == "http://ollama.example:11434/api/chat"
+            )
+    finally:
+        importlib.reload(ai_investigator)
 
 
 def test_investigate_incident_parses_successful_ollama_response():
